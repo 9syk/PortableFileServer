@@ -7,6 +7,60 @@ import main, core
 
 
 class Gui(unittest.TestCase):
+    def test_large_file_confirmation(self):
+        import time
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            main, "HOME", Path(folder)
+        ), patch.object(core, "HOME", Path(folder)), patch.object(
+            main, "generate", return_value="生成成功"
+        ) as generate, patch.object(main.messagebox, "askyesno") as confirm:
+            w = main.tk.Tk()
+            w.withdraw()
+            a = main.App(w)
+            target = Path(folder) / "share/test.bin"
+            try:
+                for number, unit, warning, accept in [
+                    (4_999_999_999, "B", False, False),
+                    (5_000_000_000, "B", True, False),
+                    (5_000_000_001, "B", True, False),
+                    (5000, "MB", True, False),
+                    (5, "GB", True, True),
+                    (4, "GiB", False, False),
+                    (5, "GiB", True, False),
+                ]:
+                    with self.subTest(number=number, unit=unit):
+                        confirm.reset_mock()
+                        generate.reset_mock()
+                        confirm.return_value = accept
+                        a.v["number"].set(str(number))
+                        a.v["unit"].set(unit)
+                        a.make()
+                        deadline = time.monotonic() + 3
+                        while a.generating and time.monotonic() < deadline:
+                            w.update()
+                            time.sleep(0.01)
+                        self.assertFalse(a.generating)
+                        if warning:
+                            confirm.assert_called_once()
+                            self.assertEqual(confirm.call_args.kwargs["default"], "no")
+                            self.assertIn(str(target), confirm.call_args.args[1])
+                        else:
+                            confirm.assert_not_called()
+                        self.assertEqual(generate.call_count, int(not warning or accept))
+                        self.assertFalse(target.exists())
+                target.write_bytes(b"old")
+                confirm.reset_mock()
+                confirm.side_effect = [True, False]
+                a.make()
+                self.assertEqual(confirm.call_count, 2)
+                self.assertEqual(confirm.call_args.args[0], "上書き確認")
+                generate.assert_not_called()
+                self.assertEqual(target.read_bytes(), b"old")
+            finally:
+                a.quit()
+                w.mainloop()
+
     def test_gui(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(
             main, "HOME", Path(folder)

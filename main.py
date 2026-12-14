@@ -311,6 +311,15 @@ class App:
                 or (HOME / "keys").resolve() in target.resolve().parents
             ):
                 raise ValueError("設定・鍵と別の名前を指定してください")
+            if n >= 5 * UNITS["GB"] and not messagebox.askyesno(
+                "大容量ファイルの生成確認",
+                f'{c["number"]} {c["unit"]}（{n:,} バイト）のファイルを生成しますか？\n\n'
+                f"保存先　{target}\n\nディスクの空き容量を大きく消費します。",
+                parent=self.win,
+                icon="warning",
+                default="no",
+            ):
+                return
             overwrite = target.exists()
             if overwrite and not messagebox.askyesno(
                 "上書き確認", f"{target} を置き換えますか？"
