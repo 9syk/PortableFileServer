@@ -19,6 +19,7 @@ from core import (
     validate,
 )
 from servers import Manager
+from file_list import FileList
 
 logging.basicConfig(handlers=[logging.NullHandler()])
 # Windowed builds have no console. Some FTP library error paths call isatty().
@@ -94,6 +95,7 @@ def textview(f):
 class App:
     def __init__(self, win):
         self.win = win
+        self.file_list = None
         win.title("Portable File Server")
         win.minsize(940, 690)
         self.c = defaults()
@@ -181,9 +183,19 @@ class App:
                     else s
                 )
 
+        if k == "root":
+            button(r, "ファイル一覧", self.show_files)
         button(r, "参照", choose)
         if not file:
             button(r, "開く", lambda: self.open(k))
+
+    def show_files(self):
+        if self.file_list is None or not self.file_list.winfo_exists():
+            self.file_list = FileList(self.win, self.v["root"])
+        else:
+            self.file_list.deiconify()
+            self.file_list.lift()
+            self.file_list.refresh()
 
     def open(self, k):
         p = local(self.v[k].get() or self.v["root"].get())
