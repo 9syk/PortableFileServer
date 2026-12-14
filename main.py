@@ -101,6 +101,7 @@ class App:
             self.c.update(json.loads((HOME / "settings.json").read_text("utf8")))
         else:
             (HOME / "share").mkdir(exist_ok=True)
+        self.c["ports"].setdefault("TFTP", 69)
         win.geometry(self.c["geometry"])
         style = ttk.Style()
         style.theme_use("clam")
@@ -207,7 +208,7 @@ class App:
         self.path(f, "root", "公開フォルダ")
         label(
             bar(f),
-            "FTP は平文通信です。自己署名証明書を使う場合は指紋を照合してください。",
+            "TFTP は認証なし、FTP・TFTP は平文です。自己署名証明書を使う場合は指紋を照合してください。",
         )
         r = bar(f)
         label(r, "リアルタイムログ")
@@ -320,12 +321,23 @@ class App:
         )
         button(r, "一覧更新", self.refresh)
         self.refresh()
-        a = panel(f, "一括起動の対象と TCP ポート  /  FTP と Explicit は同じ番号で共用")
+        a = panel(
+            f,
+            "一括起動の対象とポート（TFTP のみ UDP）  /  FTP と Explicit は同じ番号で共用",
+        )
         for group in [PROTOS[:2], PROTOS[2:]]:
             r = bar(a)
             for p in group:
                 tick(r, p, self.enabled[p])
                 entry(r, self.port[p], 7)
+        r = bar(a)
+        label(r, "TFTP 権限（認証なし）")
+        for k, title in [
+            ("tftp_read", "ダウンロード"),
+            ("tftp_write", "アップロード"),
+            ("tftp_overwrite", "上書き"),
+        ]:
+            tick(r, title, self.v[k])
         r = bar(a)
         label(r, "PASV")
         entry(r, self.v["low"], 7)
@@ -369,11 +381,14 @@ class App:
             self.error(f"鍵を読み込めません。形式とパスを確認してください。\n{e}")
 
     def help(self):
-        ports = "\n".join(f"{p}   TCP {n.get()}" for p, n in self.port.items())
+        ports = "\n".join(
+            f"{p}   {'UDP' if p=='TFTP' else 'TCP'} {n.get()}"
+            for p, n in self.port.items()
+        )
         messagebox.showinfo(
             "接続を確認",
             ports
-            + f'\nPASV   TCP {self.v["low"].get()} ～ {self.v["high"].get()}\n\n127.0.0.1 は同じ PC 専用です。待受 IP、起動状態、経路、認証、FTPS 方式、PASV 通知先を確認してください。\nWindows Defender ファイアウォールの詳細設定 → 受信の規則 → 新しい規則 → ポート。使用する TCP ポートと PASV 範囲だけを試験用プロファイル、接続元 IP に限定して許可してください。アクティブ方式ではクライアント側の受信も確認してください。',
+            + f'\nPASV   TCP {self.v["low"].get()} ～ {self.v["high"].get()}\n\nTFTP は要求用 UDP と転送ごとの動的 UDP を使用します。試験 LAN に限定してください。\n127.0.0.1 は同じ PC 専用です。待受 IP、起動状態、経路、認証、FTPS 方式、PASV 通知先を確認してください。\nWindows Defender ファイアウォールの詳細設定 → 受信の規則 → 新しい規則 → ポート。使用する TCP / UDP ポートと PASV 範囲だけを試験用プロファイル、接続元 IP に限定して許可してください。アクティブ方式ではクライアント側の受信も確認してください。',
         )
 
     def accounts(self, f):
@@ -718,6 +733,9 @@ class App:
                         "limit",
                         "timeout",
                         "enabled",
+                        "tftp_read",
+                        "tftp_write",
+                        "tftp_overwrite",
                     )
                 ):
                     return self.error("設定変更は全停止してから反映してください")
@@ -732,7 +750,9 @@ class App:
             and set(PROTOS[:2]) <= set(self.c["enabled"])
         ):
             names = list(dict.fromkeys(names + PROTOS[:2]))
-        if not any(u["active"] for u in self.users.values()):
+        if "TFTP" in names and not (self.c["tftp_read"] or self.c["tftp_write"]):
+            return self.error("TFTP のダウンロードまたはアップロードを許可してください")
+        if set(names) - {"TFTP"} and not any(u["active"] for u in self.users.values()):
             return self.error("ユーザー画面で有効なアカウントを登録してください")
         self.busy = True
 
@@ -780,6 +800,7 @@ class App:
                 group = next((k for k in keys if p in k), ())
                 w.configure(
                     text=("● 稼働中  " if group else "○ 停止中  ")
+                    + ("UDP " if p == "TFTP" else "")
                     + f'{self.c["ip"]}:{self.c["ports"][p]}'
                     + ("  共用" if len(group) > 1 else ""),
                     foreground="#00685f" if group else "#526579",

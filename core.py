@@ -6,7 +6,7 @@ HOME = (
     Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 )
 LEVELS = ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"]
-PROTOS = ["FTP", "Explicit FTPS", "Implicit FTPS", "SFTP"]
+PROTOS = ["FTP", "Explicit FTPS", "Implicit FTPS", "SFTP", "TFTP"]
 RIGHTS = dict(
     l="一覧",
     r="ダウンロード",
@@ -25,7 +25,10 @@ def defaults():
     return dict(
         root="share",
         ip="127.0.0.1",
-        ports=dict(zip(PROTOS, [21, 21, 990, 22])),
+        ports=dict(zip(PROTOS, [21, 21, 990, 22, 69])),
+        tftp_read=True,
+        tftp_write=False,
+        tftp_overwrite=False,
         enabled=["FTP"],
         low=50000,
         high=50100,

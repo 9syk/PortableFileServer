@@ -1,4 +1,4 @@
-import unittest, tempfile, ftplib, io, time, socket, hashlib, threading, logging
+import unittest, tempfile, ftplib, io, time, socket, hashlib, threading, logging, shutil
 from pathlib import Path
 from core import defaults, PROTOS, Audit, password, generate, RIGHTS
 from servers import Manager
@@ -76,7 +76,7 @@ class Tests(unittest.TestCase):
         import ssl, paramiko
 
         self.c["keydir"] = str(self.root / "keys")
-        self.m.start(self.c, PROTOS[1:])
+        self.m.start(self.c, PROTOS[1:4])
 
         class Implicit(ftplib.FTP_TLS):
             def getresp(self):
@@ -317,3 +317,115 @@ class Tests(unittest.TestCase):
             f.prot_p()
             self.assertEqual(f.nlst(), [])
             f.quit()
+
+    def test_tftp(self):
+        import tftpy
+
+        self.c.update(tftp_write=True, level="TRACE")
+        self.m.start(self.c, ["TFTP"])
+        for n, opts in [
+            (0, {}),
+            (1024, {}),
+            (21196, {"blksize": 1468, "tsize": 21196}),
+        ]:
+            source = self.root / "original"
+            dest = self.root / "received"
+            source.write_bytes(bytes(i % 256 for i in range(n)))
+            name = f"tftp{n}.bin"
+            client = tftpy.TftpClient(
+                "127.0.0.1", self.c["ports"]["TFTP"], options=opts, flock=False
+            )
+            client.upload(name, str(source), timeout=2)
+            client.options = dict(opts, tsize=0) if opts else {}
+            client.download(name, str(dest), timeout=2)
+            self.assertEqual(dest.read_bytes(), source.read_bytes())
+        time.sleep(0.2)
+        log = "".join(p.read_text("utf8") for p in (self.root / "logs").glob("*"))
+        for x in [
+            "RRQ",
+            "WRQ",
+            "OACK",
+            "transferred=21196 B",
+            "ACK block",
+            "DATA block",
+        ]:
+            self.assertIn(x, log)
+
+    def test_tftp_permissions(self):
+        self.c["ports"]["TFTP"] = self.c["ports"]["FTP"]
+        self.m.start(self.c, ["TFTP", "FTP"])
+        target = self.share / "file"
+        target.write_bytes(b"abc")
+        addr = ("127.0.0.1", self.c["ports"]["TFTP"])
+
+        def request(code, path):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(3)
+                sock.sendto(bytes([0, code]) + path + b"\0octet\0", addr)
+                return sock.recv(1024)
+
+        self.assertEqual(request(2, b"new")[:4], b"\0\5\0\2")
+        self.assertEqual(request(1, b"../hidden")[:4], b"\0\5\0\2")
+        self.assertEqual(request(1, b"missing")[:4], b"\0\5\0\1")
+        self.m.stop("TFTP")
+        self.c["tftp_write"] = True
+        self.m.start(self.c, ["TFTP"])
+        self.assertEqual(request(2, b"file")[:4], b"\0\5\0\6")
+        self.assertEqual(target.read_bytes(), b"abc")
+        self.assertEqual(request(2, b"partial")[:4], bytes([0, 4, 0, 0]))
+        self.m.stop()
+        time.sleep(0.35)
+        self.assertEqual(list(self.share.iterdir()), [target])
+
+    def test_tftp_retry(self):
+        self.c.update(tftp_write=True, tftp_overwrite=True)
+        self.m.start(self.c, ["TFTP"])
+        p = self.share / "a"
+        p.write_bytes(b"abc")
+        addr = ("127.0.0.1", self.c["ports"]["TFTP"])
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(4)
+            sock.sendto(b"\0\1a\0octet\0", addr)
+            data, tid = sock.recvfrom(1024)
+            self.assertEqual(data, b"\0\3\0\1abc")
+            self.assertEqual(sock.recvfrom(1024), (data, tid))
+            sock.sendto(b"\0\4\0\1", tid)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(3)
+            sock.sendto(b"\0\2a\0octet\0", addr)
+            _, tid = sock.recvfrom(1024)
+            for i in range(2):
+                sock.sendto(b"\0\3\0\1" + b"Z" * 512, tid)
+                self.assertEqual(sock.recv(100), b"\0\4\0\1")
+            sock.sendto(b"\0\3\0\2!", tid)
+            self.assertEqual(sock.recv(100), b"\0\4\0\2")
+            self.assertEqual(p.read_bytes(), b"Z" * 512 + b"!")
+            sock.sendto(b"\0\3\0\2!", tid)
+            self.assertEqual(sock.recv(100), b"\0\4\0\2")
+
+    @unittest.skipUnless(shutil.which("curl.exe"), "curl.exe not available")
+    def test_tftp_curl(self):
+        import subprocess
+
+        if " tftp " not in subprocess.check_output(
+            ["curl.exe", "--version"], text=True
+        ):
+            self.skipTest("curl without TFTP")
+        self.c.update(tftp_write=True, users={})
+        self.m.start(self.c, ["TFTP"])
+        url = f"tftp://127.0.0.1:{self.c['ports']['TFTP']}/curl.bin"
+        cmd = [
+            "curl.exe",
+            "-q",
+            "--noproxy",
+            "*",
+            "-sS",
+            "--max-time",
+            "10",
+            "--tftp-blksize",
+            "1468",
+        ]
+        original = self.root / "curl-input"
+        original.write_bytes(bytes(i % 256 for i in range(21196)))
+        subprocess.run(cmd + ["-T", str(original), url], check=True)
+        self.assertEqual(subprocess.check_output(cmd + [url]), original.read_bytes())

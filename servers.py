@@ -369,15 +369,19 @@ class Manager:
         c = copy.deepcopy(c)
         groups = {}
         for p in names:
-            groups.setdefault(c["ports"][p], []).append(p)
+            groups.setdefault((c["ports"][p], p == "TFTP"), []).append(p)
         with self.lock:
-            for port, group in groups.items():
+            for (port, udp), group in groups.items():
                 key = tuple(sorted(group))
                 if key in self.listeners:
                     continue
                 if len(group) > 1 and set(group) != set(PROTOS[:2]):
                     raise ValueError(f"ポート {port} が重複しています")
-                if "SFTP" in group:
+                if udp:
+                    from tftp_service import listen
+
+                    run = None
+                elif "SFTP" in group:
                     from secure import ssh_factory
 
                     run = ssh_factory(c)
@@ -387,11 +391,14 @@ class Manager:
                     def run(s, h=handler):
                         serve_ftp(s, h)
 
-                sock = socket.socket()
+                sock = socket.socket(
+                    socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM
+                )
                 try:
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
                     sock.bind((c["ip"], port))
-                    sock.listen(32)
+                    if not udp:
+                        sock.listen(32)
                     sock.settimeout(0.25)
                 except OSError as e:
                     sock.close()
@@ -400,9 +407,13 @@ class Manager:
                     ) from e
                 self.listeners[key] = sock
                 for p in key:
-                    self.audit.log(p, f'起動 {c["ip"]}:{port}')
+                    self.audit.log(
+                        p, f'起動 {"UDP" if udp else "TCP"} {c["ip"]}:{port}'
+                    )
                 threading.Thread(
-                    target=self.accept, args=(key, sock, run, c), daemon=True
+                    target=listen if udp else self.accept,
+                    args=(self, key, sock, c) if udp else (key, sock, run, c),
+                    daemon=True,
                 ).start()
 
     def accept(self, key, sock, run, c):

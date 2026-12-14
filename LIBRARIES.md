@@ -6,6 +6,7 @@
 |---|---|---|
 |CPython 3.14.1 / Tkinter|実行環境、GUI、ハッシュ、ソケット|PSF License、同梱物は Python.txt 参照|
 |Tcl/Tk 8.6|GUI|Tcl/Tk License|
+|tftpy 0.8.7|TFTP パケット処理・転送制御|MIT|
 |pyftpdlib 2.2.0|FTP、FTPS|MIT|
 |pyasynchat 1.0.5、pyasyncore 1.0.5|非同期 FTP 処理|PSF-2.0|
 |pyOpenSSL 26.5.1|TLS|Apache-2.0|

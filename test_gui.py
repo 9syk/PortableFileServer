@@ -15,7 +15,18 @@ class Gui(unittest.TestCase):
         ):
             w = main.tk.Tk()
             w.withdraw()
+            legacy = core.defaults()
+            for k in ("tftp_read", "tftp_write", "tftp_overwrite"):
+                legacy.pop(k)
+            legacy["ports"].pop("TFTP")
+            legacy["ports"]["FTP"] = 2121
+            (Path(folder) / "share").mkdir()
+            core.save(legacy)
             a = main.App(w)
+            self.assertEqual(a.port["TFTP"].get(), "69")
+            self.assertFalse(a.enabled["TFTP"].get())
+            self.assertEqual(a.port["FTP"].get(), "2121")
+            self.assertFalse(a.v["tftp_write"].get())
             w.update_idletasks()
             for tab in a.nb.tabs():
                 a.nb.select(tab)

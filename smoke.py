@@ -35,7 +35,15 @@ def run(source):
     app = case.root / "移動テスト"
     try:
         shutil.copytree(source, app)
-        case.c.update(auto=True, enabled=PROTOS, root="share", logs="logs", timeout=20)
+        case.c.update(
+            auto=True,
+            tftp_write=True,
+            level="TRACE",
+            enabled=PROTOS,
+            root="share",
+            logs="logs",
+            timeout=20,
+        )
         (app / "share").mkdir()
         (app / "settings.json").write_text(json.dumps(case.c), "utf8")
         startup = subprocess.STARTUPINFO()
@@ -62,7 +70,9 @@ def run(source):
             case.root = app
             case.m.start = lambda *_: None
             case.test_secure()
-            print("Packaged FTP, explicit/implicit FTPS and SFTP OK")
+            case.test_tftp()
+            case.test_tftp_curl()
+            print("Packaged FTP, explicit/implicit FTPS, SFTP and TFTP OK")
         finally:
             close_gui(proc)
             log = "".join(p.read_text("utf8") for p in (app / "logs").glob("*"))

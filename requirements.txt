@@ -23,3 +23,4 @@ pyOpenSSL==26.5.1
 pytokens==0.4.1
 pywin32-ctypes==0.2.3
 setuptools==84.2.1
+tftpy==0.8.7
