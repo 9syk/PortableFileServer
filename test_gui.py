@@ -1,0 +1,53 @@
+"""Exercise Tk callbacks with isolated settings on a Windows desktop."""
+
+import tempfile, unittest
+from pathlib import Path
+from unittest.mock import patch
+import main, core
+
+
+class Gui(unittest.TestCase):
+    def test_gui(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            main, "HOME", Path(folder)
+        ), patch.object(core, "HOME", Path(folder)), patch.object(
+            main.messagebox, "showerror", side_effect=AssertionError
+        ):
+            w = main.tk.Tk()
+            w.withdraw()
+            a = main.App(w)
+            w.update_idletasks()
+            for tab in a.nb.tabs():
+                a.nb.select(tab)
+                w.update_idletasks()
+                print(
+                    a.nb.tab(tab, "text"),
+                    w.nametowidget(tab).winfo_reqwidth(),
+                    w.nametowidget(tab).winfo_reqheight(),
+                )
+            a.uname.set("tester")
+            a.pw.set("gui-fixture")
+            a.register()
+            self.assertNotIn(
+                "gui-fixture", (Path(folder) / "settings.json").read_text("utf8")
+            )
+            existing = Path(folder) / "share/test.bin"
+            existing.write_bytes(b"old")
+            with patch.object(
+                main.messagebox, "askyesno", return_value=False
+            ) as confirm:
+                a.make()
+                confirm.assert_called_once()
+                self.assertEqual(existing.read_bytes(), b"old")
+            with patch.object(main.messagebox, "askyesno", return_value=True):
+                a.make()
+
+            def wait():
+                if a.generating:
+                    w.after(100, wait)
+                else:
+                    a.quit()
+
+            w.after(200, wait)
+            w.mainloop()
+            self.assertEqual((Path(folder) / "share/test.bin").stat().st_size, 21196)

@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+build/
+dist/
+*.spec
+*.log
+*.zip
+*.pem
+*.key
+*.json
+share/
+logs/
+keys/
+.scratch/
