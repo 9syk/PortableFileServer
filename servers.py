@@ -362,21 +362,64 @@ class Manager:
         self.ids = itertools.count(1)
         self.listeners = {}
         self.sessions = {}
+        self.configs = {}
         self.lock = threading.RLock()
+
+    @staticmethod
+    def relevant(c, key):
+        fields = {"root", "ip", "timeout", "limit"}
+        if "TFTP" in key:
+            fields.update(("tftp_read", "tftp_write", "tftp_overwrite"))
+        else:
+            fields.add("users")
+            if "SFTP" in key:
+                fields.add("host")
+            else:
+                fields.update(("low", "high", "pasv"))
+                if any("FTPS" in p for p in key):
+                    fields.update(("cert", "key"))
+        return ([c["ports"][p] for p in key], {k: c[k] for k in fields})
+
+    @staticmethod
+    def groups(c, wanted):
+        groups = {}
+        for p in PROTOS:
+            if p in wanted:
+                groups.setdefault((c["ports"][p], p == "TFTP"), []).append(p)
+        for (port, _), group in groups.items():
+            if len(group) > 1 and set(group) != set(PROTOS[:2]):
+                raise ValueError(f"ポート {port} が重複しています")
+        return groups
+
+    def sync(self, c, wanted):
+        """Replace only listeners whose active configuration has changed."""
+        keys = [tuple(sorted(g)) for g in self.groups(c, wanted).values()]
+        with self.lock:
+            for key in list(self.listeners):
+                if key not in keys or self.relevant(c, key) != self.relevant(
+                    self.configs[key], key
+                ):
+                    self.stop(key[0])
+            errors = []
+            for key in keys:
+                if key in self.listeners:
+                    continue
+                try:
+                    self.start(c, key)
+                except Exception as e:
+                    errors.append(f"{' / '.join(key)}  {e}")
+            if errors:
+                raise ValueError("\n".join(errors))
 
     def start(self, c, names):
         validate(c)
         c = copy.deepcopy(c)
-        groups = {}
-        for p in names:
-            groups.setdefault((c["ports"][p], p == "TFTP"), []).append(p)
+        groups = self.groups(c, names)
         with self.lock:
             for (port, udp), group in groups.items():
                 key = tuple(sorted(group))
                 if key in self.listeners:
                     continue
-                if len(group) > 1 and set(group) != set(PROTOS[:2]):
-                    raise ValueError(f"ポート {port} が重複しています")
                 if udp:
                     from tftp_service import listen
 
@@ -406,6 +449,7 @@ class Manager:
                         f'{c["ip"]}:{port} 待受失敗（競合・IP・権限を確認） {e}'
                     ) from e
                 self.listeners[key] = sock
+                self.configs[key] = c
                 for p in key:
                     self.audit.log(
                         p, f'起動 {"UDP" if udp else "TCP"} {c["ip"]}:{port}'
@@ -454,6 +498,7 @@ class Manager:
             for key, sock in list(self.listeners.items()):
                 if not proto or proto in key:
                     del self.listeners[key]
+                    del self.configs[key]
                     sock.close()
                     for p in key:
                         self.audit.log(p, "停止")

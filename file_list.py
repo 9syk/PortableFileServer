@@ -71,6 +71,7 @@ class FileList(tk.Toplevel):
         self.cancel = threading.Event()
         self.timer = None
         self.names = {}
+        self.paths = {}
         body = ttk.Frame(self, padding=14)
         body.pack(fill="both", expand=True)
         toolbar = ttk.Frame(body)
@@ -84,7 +85,7 @@ class FileList(tk.Toplevel):
         ).pack(side="right", padx=8)
         ttk.Label(
             toolbar,
-            text="1クリックでファイル名をコピー",
+            text="列をクリックしてコピー",
             font=("Yu Gothic UI", 11, "bold"),
         ).pack(side="left")
         self.path = ttk.Label(body, foreground="#526579")
@@ -103,8 +104,8 @@ class FileList(tk.Toplevel):
             selectmode="browse",
         )
         for key, title, width in [
-            ("file", "ファイル名", 340),
-            ("folder", "フォルダ", 190),
+            ("file", "ファイル名（名前をコピー）", 320),
+            ("folder", "フォルダ（相対パスをコピー）", 220),
             ("size", "サイズ（バイト）", 140),
         ]:
             tree.heading(key, text=title, anchor="w")
@@ -151,6 +152,7 @@ class FileList(tk.Toplevel):
         self.stop_scan()
         self.tree.delete(*self.tree.get_children())
         self.names.clear()
+        self.paths.clear()
         source = self.root_var.get()
         if not source:
             self.path.configure(text="")
@@ -183,6 +185,9 @@ class FileList(tk.Toplevel):
                 "", "end", values=(name, "/" if folder == "." else folder, f"{size:,}")
             )
             self.names[row] = name
+            self.paths[row] = (
+                os.path.join(folder, name) if folder != "." else name
+            ).replace("\\", "/")
         if start + 200 < len(rows):
             self.timer = self.after(5, self.populate, rows, note, start + 200)
         else:
@@ -191,12 +196,14 @@ class FileList(tk.Toplevel):
 
     def clicked(self, event):
         if self.tree.identify_region(event.x, event.y) == "cell":
-            self.copy(self.tree.identify_row(event.y))
+            column = self.tree.identify_column(event.x)
+            if column in ("#1", "#2"):
+                self.copy(self.tree.identify_row(event.y), column == "#2")
 
-    def copy(self, row):
+    def copy(self, row, relative=False):
         if row not in self.names:
             return
-        name = self.names[row]
+        name = self.paths[row] if relative else self.names[row]
         try:
             self.master.clipboard_clear()
             self.master.clipboard_append(name)

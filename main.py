@@ -59,8 +59,10 @@ def combo(f, v, items, width=16):
     return w
 
 
-def tick(f, title, v):
-    ttk.Checkbutton(f, text=title, variable=v).pack(side="left", padx=6)
+def tick(f, title, v, command=None):
+    ttk.Checkbutton(f, text=title, variable=v, command=command).pack(
+        side="left", padx=6
+    )
 
 
 def panel(f, title):
@@ -100,10 +102,11 @@ class App:
         win.minsize(940, 690)
         self.c = defaults()
         if (HOME / "settings.json").exists():
-            self.c.update(json.loads((HOME / "settings.json").read_text("utf8")))
-        else:
+            stored = json.loads((HOME / "settings.json").read_text("utf-8-sig"))
+            stored["ports"] = {**self.c["ports"], **stored.get("ports", {})}
+            self.c.update(stored)
+        if self.c["root"] == "share":
             (HOME / "share").mkdir(exist_ok=True)
-        self.c["ports"].setdefault("TFTP", 69)
         win.geometry(self.c["geometry"])
         style = ttk.Style()
         style.theme_use("clam")
@@ -121,6 +124,9 @@ class App:
         self.m = Manager(self.audit)
         self.events = queue.Queue()
         self.busy = False
+        self.wanted = set()
+        self.pending = False
+        self.change_timer = None
         self.closing = False
         self.v = {
             k: (tk.BooleanVar if isinstance(v, bool) else tk.StringVar)(value=v)
@@ -142,6 +148,12 @@ class App:
             bg="#112d47",
             fg="white",
         ).pack(side="left")
+        self.save_button = ttk.Button(
+            head, text="設定保存", style="Go.TButton", command=self.persist
+        )
+        self.save_button.pack(side="right", padx=(15, 0))
+        self.state_note = tk.Label(head, bg="#112d47", fg="#ffd992")
+        self.state_note.pack(side="right", padx=10)
         self.status = tk.Label(head, bg="#112d47", fg="#84ecdc")
         self.status.pack(side="right")
         nb = ttk.Notebook(win)
@@ -158,6 +170,14 @@ class App:
             nb.add(f, text=title)
             fn(f)
         self.nb = nb
+        self.warning = ttk.Label(win, foreground="#9a3926")
+        self.resetting = False
+        for var in self.enabled.values():
+            var.trace_add("write", lambda *_: self.changed("enabled"))
+        for k, var in {**self.v, **self.port}.items():
+            var.trace_add("write", lambda *_, name=k: self.changed(name))
+        self.saved_size = self.c["geometry"]
+        win.bind("<Configure>", self.resized, add="+")
         win.protocol("WM_DELETE_WINDOW", self.quit)
         win.after(100, self.update)
         if self.c["auto"]:
@@ -206,17 +226,17 @@ class App:
 
     def home(self, f):
         r = bar(f)
-        button(r, "有効なサーバーを起動", self.launch, "Go.TButton")
-        button(r, "すべて停止", self.m.stop)
-        button(r, "設定を保存", self.apply)
-        label(r, "設定変更は全停止後に保存してください。")
+        button(r, "一括起動", self.launch, "Go.TButton")
+        button(r, "すべて停止", self.stop)
+        label(r, "チェックした方式が一括起動と自動起動の対象です。")
         self.states = {}
         for p in PROTOS:
             r = bar(f)
             label(r, p, width=17, font=("Segoe UI Semibold", 11))
             self.states[p] = label(r, "停止", width=38)
             button(r, "起動", lambda p=p: self.launch(p))
-            button(r, "停止", lambda p=p: self.m.stop(p))
+            button(r, "停止", lambda p=p: self.stop(p))
+            tick(r, "一括起動に含める", self.enabled[p])
         self.path(f, "root", "公開フォルダ")
         label(
             bar(f),
@@ -322,7 +342,8 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def network(self, f):
-        r = bar(f)
+        shared = panel(f, "共通ネットワーク設定")
+        r = bar(shared)
         label(r, "待受 IPv4")
         entry(r, self.v["ip"], 16)
         self.nic = ttk.Combobox(r, state="readonly", width=38)
@@ -333,48 +354,75 @@ class App:
         )
         button(r, "一覧更新", self.refresh)
         self.refresh()
-        a = panel(
-            f,
-            "一括起動の対象とポート（TFTP のみ UDP）  /  FTP と Explicit は同じ番号で共用",
-        )
-        for group in [PROTOS[:2], PROTOS[2:]]:
+        r = bar(shared)
+        label(r, "最大同時接続数")
+        entry(r, self.v["limit"], 7)
+        label(r, "タイムアウト（秒）")
+        entry(r, self.v["timeout"], 7)
+        tick(r, "起動時に一括起動", self.v["auto"])
+        tabs = self.protocol_tabs = ttk.Notebook(f)
+        tabs.pack(fill="both", expand=True, pady=7)
+
+        def page(title, protocols):
+            frame = ttk.Frame(tabs, padding=12)
+            tabs.add(frame, text=title)
+            r = bar(frame)
+            for proto in protocols:
+                label(
+                    r, proto + ("　UDP ポート" if proto == "TFTP" else "　TCP ポート")
+                )
+                entry(r, self.port[proto], 8)
+            return frame
+
+        def pasv(frame):
+            a = panel(frame, "パッシブモード（FTP・FTPS 共通）")
             r = bar(a)
-            for p in group:
-                tick(r, p, self.enabled[p])
-                entry(r, self.port[p], 7)
-        r = bar(a)
-        label(r, "TFTP 権限（認証なし）")
+            label(r, "ポート範囲")
+            entry(r, self.v["low"], 7)
+            label(r, "～")
+            entry(r, self.v["high"], 7)
+            label(r, "通知 IP（空欄＝自動）")
+            entry(r, self.v["pasv"], 16)
+
+        ftp = page("FTP", ["FTP"])
+        label(
+            bar(ftp),
+            "FTP は平文です。Explicit FTPS と同じポートで両方を起動すると待受を共用します。",
+        )
+        pasv(ftp)
+        tls = page("FTPS", PROTOS[1:3])
+        self.path(tls, "cert", "TLS 証明書 PEM", True)
+        self.path(tls, "key", "TLS 秘密鍵 PEM", True)
+        label(
+            bar(tls), "両方が空欄なら自己署名証明書を自動生成し、次回から再利用します。"
+        )
+        pasv(tls)
+        ssh = page("SFTP", ["SFTP"])
+        self.path(ssh, "host", "SSH ホスト鍵", True)
+        label(
+            bar(ssh),
+            "空欄ならホスト鍵を自動生成して再利用します。公開鍵認証は「ユーザー」で設定できます。",
+        )
+        tftp = page("TFTP", ["TFTP"])
+        r = bar(panel(tftp, "認証なしのアクセス権限"))
         for k, title in [
             ("tftp_read", "ダウンロード"),
             ("tftp_write", "アップロード"),
             ("tftp_overwrite", "上書き"),
         ]:
             tick(r, title, self.v[k])
-        r = bar(a)
-        label(r, "PASV")
-        entry(r, self.v["low"], 7)
-        label(r, "～")
-        entry(r, self.v["high"], 7)
-        label(r, "通知 IP（空欄＝自動）")
-        entry(r, self.v["pasv"], 16)
-        r = bar(a)
-        label(r, "最大同時接続数")
-        entry(r, self.v["limit"], 7)
-        label(r, "タイムアウト（秒）")
-        entry(r, self.v["timeout"], 7)
-        tick(r, "起動時に自動で待受開始", self.v["auto"])
-        a = panel(f, "暗号化  /  空欄は初回に自動生成し、次回以降も再利用")
-        for k, t in [
-            ("cert", "TLS 証明書 PEM"),
-            ("key", "TLS 秘密鍵 PEM"),
-            ("host", "SSH ホスト鍵"),
-        ]:
-            self.path(a, k, t, True)
+        label(
+            bar(tftp),
+            "上書きにはアップロードの許可も必要です。認証・暗号化がないため試験 LAN 内で使用してください。",
+        )
         r = bar(f)
-        button(r, "設定を保存", self.apply, "Go.TButton")
         button(r, "鍵生成・指紋確認", self.keys)
         button(r, "接続とFWの確認", self.help)
         button(r, "初期化", self.reset)
+        label(
+            bar(f),
+            "変更は自動反映され、対象の待受は再起動して接続が切れます。次回も使うには右上の「設定保存」を押してください。",
+        )
 
     def refresh(self):
         self.nic["values"] = ["0.0.0.0  全インターフェース"] + [
@@ -421,7 +469,7 @@ class App:
         r = bar(a)
         label(r, "ユーザー名", width=17)
         self.ue = entry(r, self.uname, 25)
-        tick(r, "有効", self.active)
+        tick(r, "有効", self.active, self.user_options)
         r = bar(a)
         label(r, "新パスワード", width=17)
         self.pe = entry(r, self.pw, 25, show="●")
@@ -429,18 +477,57 @@ class App:
         r = bar(a)
         label(r, "SSH 公開鍵（1行）", width=17)
         self.ke = entry(r, self.pub, 44)
+        for widget in (self.ue, self.pe, self.ke):
+            widget.bind("<Return>", lambda _: self.register())
+            widget.bind("<FocusOut>", self.commit_existing)
         a = panel(f, "アクセス権限")
         self.right = {k: tk.BooleanVar() for k in RIGHTS}
         for i, (k, t) in enumerate(RIGHTS.items()):
             if i % 4 == 0:
                 r = bar(a)
-            tick(r, t, self.right[k])
-        button(bar(a), "すべて許可", lambda: [v.set(True) for v in self.right.values()])
+            tick(r, t, self.right[k], self.user_options)
+        self.toggle_button = button(bar(a), "すべて許可", self.toggle_rights)
         r = bar(f)
-        button(r, "ユーザーを登録・保存", self.register, "Go.TButton")
-        label(r, "全サーバーを停止してから登録してください。")
+        button(r, "ユーザーを登録・更新", self.register, "Go.TButton")
+        label(
+            r,
+            "登録済みの権限変更はすぐ反映され、FTP・FTPS・SFTP の接続が切れます。",
+        )
         self.userlist = label(bar(f), "")
         self.edit("")
+
+    def update_toggle(self):
+        self.toggle_button.configure(
+            text=(
+                "すべて不許可"
+                if all(v.get() for v in self.right.values())
+                else "すべて許可"
+            )
+        )
+
+    def toggle_rights(self):
+        allow = not all(v.get() for v in self.right.values())
+        for v in self.right.values():
+            v.set(allow)
+        self.user_options()
+
+    def user_options(self):
+        self.update_toggle()
+        name = self.original
+        if not name:
+            return
+        u = self.users.get(name, dict(hash="", pub=""))
+        self.users = {
+            **self.users,
+            name: dict(
+                u,
+                active=self.active.get(),
+                rights="".join(k for k, v in self.right.items() if v.get()),
+            ),
+        }
+        self.userbox["values"] = list(self.users)
+        self.user_status()
+        self.changed("users")
 
     def edit(self, name):
         self.original = name
@@ -456,15 +543,37 @@ class App:
             w.configure(state="disabled" if anon else "normal")
         for k, v in self.right.items():
             v.set(k in u.get("rights", "lr"))
+        self.update_toggle()
+        self.user_status()
+
+    def user_status(self):
         self.userlist.configure(
             text="匿名接続  "
             + ("有効" if self.users.get("anonymous", {}).get("active") else "無効")
             + f"     登録数  {len(self.users)}"
         )
 
+    def credentials_changed(self):
+        return (
+            self.uname.get() != self.original
+            or bool(self.pw.get())
+            or self.pub.get() != self.users.get(self.original, {}).get("pub", "")
+        )
+
+    def commit_existing(self, event):
+        if (
+            self.original in self.users
+            and self.credentials_changed()
+            and not self.closing
+            and not getattr(self, "committing", False)
+        ):
+            self.committing = True
+            try:
+                self.register()
+            finally:
+                self.committing = False
+
     def register(self):
-        if not self.idle():
-            return
         name = self.uname.get().strip()
         pw = self.pw.get()
         pub = self.pub.get().strip()
@@ -499,26 +608,22 @@ class App:
             pub=pub,
             rights="".join(k for k, v in self.right.items() if v.get()),
         )
-        self.save_users(users, name)
+        self.set_users(users, name)
+        return True
 
     def delete(self):
-        if (
-            self.idle()
-            and self.original in self.users
-            and messagebox.askyesno("削除", self.original + " を削除しますか？")
+        if self.original in self.users and messagebox.askyesno(
+            "削除", self.original + " を削除しますか？"
         ):
             u = copy.deepcopy(self.users)
             del u[self.original]
-            self.save_users(u, "")
+            self.set_users(u, "")
 
-    def save_users(self, u, name):
-        try:
-            save(dict(self.c, users=u))
-        except Exception as e:
-            return self.error(e)
-        self.c["users"] = self.users = u
+    def set_users(self, u, name):
+        self.users = u
         self.edit(name)
-        self.audit.log("APP", "ユーザー設定を保存しました")
+        self.changed("users")
+        self.audit.log("APP", "ユーザー設定を変更しました")
 
     def connections(self, f):
         r = bar(f)
@@ -571,25 +676,8 @@ class App:
         tick(r, "日別に自動保存", self.v["save"])
         label(r, "記録レベル以上")
         combo(r, self.v["level"], LEVELS, 9)
-        button(r, "ログ設定を反映", self.applylogs)
         self.path(f, "logs", "ログ保存先")
         self.notice = label(bar(f), "")
-
-    def applylogs(self):
-        try:
-            c = dict(
-                self.c,
-                **{k: self.v[k].get() for k in ("save", "level", "logs", "scroll")},
-            )
-            validate(c)
-            if c["save"]:
-                local(c["logs"]).mkdir(exist_ok=True, parents=True)
-            save(c)
-            self.c.update(c)
-            self.audit.error = ""
-            self.audit.log("APP", "ログ設定を保存しました")
-        except Exception as e:
-            self.error(e)
 
     def clearfilter(self):
         self.query.set("")
@@ -687,18 +775,94 @@ class App:
         validate(c)
         return c
 
-    def apply(self):
-        if not self.idle():
+    def resized(self, event):
+        if (
+            event.widget is self.win
+            and self.win.state() == "normal"
+            and f"{event.width}x{event.height}" != self.saved_size
+        ):
+            self.state_note.configure(text="未保存")
+
+    def changed(self, name):
+        if self.resetting or self.closing:
+            return
+        self.state_note.configure(text="未保存")
+        if name in (
+            "users",
+            "tftp_read",
+            "tftp_write",
+            "tftp_overwrite",
+            "level",
+            "save",
+            "scroll",
+            "auto",
+            "enabled",
+        ):
+            if name == "users":
+                self.c["users"] = self.users
+            elif name == "enabled":
+                self.c["enabled"] = [p for p, v in self.enabled.items() if v.get()]
+            else:
+                self.c[name] = self.v[name].get()
+            if (
+                name in ("users", "tftp_read", "tftp_write", "tftp_overwrite")
+                and self.wanted
+            ):
+                self.reconcile()
+            return
+        if name in ("number", "unit", "name", "mode", "pattern", "dest", "digest"):
+            self.c[name] = self.v[name].get()
+            return
+        if self.change_timer:
+            self.win.after_cancel(self.change_timer)
+        self.change_timer = self.win.after(450, self.apply_live)
+
+    def apply_live(self):
+        if self.change_timer:
+            self.win.after_cancel(self.change_timer)
+            self.change_timer = None
+        if self.closing:
             return False
         try:
             c = self.config()
-            save(c)
-            self.c.update(c)
-            self.audit.log("APP", "設定を保存しました")
-            return True
-        except Exception as e:
-            self.error(e)
+            if bool(c["cert"]) != bool(c["key"]):
+                raise ValueError("TLS 証明書と秘密鍵を両方指定してください")
+            self.m.groups(c, self.wanted)
+            if not c["logs"]:
+                raise ValueError("ログ保存先を指定してください")
+        except (ValueError, OSError) as e:
+            self.warning.configure(text=f"未反映　{e}")
+            self.warning.pack(before=self.nb, fill="x", padx=15, pady=3)
             return False
+        self.warning.pack_forget()
+        old = self.c.copy()
+        self.c.update(c)
+        if old["logs"] != c["logs"]:
+            self.audit.error = ""
+        if (
+            old["root"] != c["root"]
+            and self.file_list
+            and self.file_list.winfo_exists()
+        ):
+            self.file_list.refresh()
+        if any(
+            self.m.relevant(old, (p,)) != self.m.relevant(c, (p,)) for p in self.wanted
+        ):
+            self.reconcile()
+        return True
+
+    def persist(self):
+        if self.credentials_changed() and not self.register():
+            return
+        if not self.apply_live():
+            return
+        try:
+            save(self.c)
+        except Exception as e:
+            return self.error(e)
+        self.saved_size = self.c["geometry"]
+        self.state_note.configure(text="保存済み")
+        self.audit.log("APP", "設定を settings.json に保存しました")
 
     def reset(self):
         if not self.idle() or self.generating:
@@ -709,7 +873,7 @@ class App:
         ):
             c = defaults()
             (HOME / "share").mkdir(exist_ok=True)
-            save(c)
+            self.resetting = True
             self.c.update(c)
             for k, v in self.v.items():
                 v.set(c[k])
@@ -720,60 +884,48 @@ class App:
             self.edit("")
             self.win.geometry(c["geometry"])
             self.clearfilter()
+            self.resetting = False
+            self.state_note.configure(text="未保存")
+            self.apply_live()
 
     def launch(self, p=None, auto=False):
-        if self.busy or self.closing:
+        if self.closing or not self.apply_live():
             return
-        if not self.m.listeners:
-            if not self.apply():
-                return
-        else:
-            try:
-                c = self.config()
-                if any(
-                    c[k] != self.c[k]
-                    for k in (
-                        "ip",
-                        "root",
-                        "ports",
-                        "low",
-                        "high",
-                        "pasv",
-                        "cert",
-                        "host",
-                        "key",
-                        "limit",
-                        "timeout",
-                        "enabled",
-                        "tftp_read",
-                        "tftp_write",
-                        "tftp_overwrite",
-                    )
-                ):
-                    return self.error("設定変更は全停止してから反映してください")
-            except Exception as e:
-                return self.error(e)
         names = [p] if p else list(self.c["enabled"])
         if not names:
-            return self.error("サーバー設定で起動対象を選んでください")
-        if (
-            set(names) & set(PROTOS[:2])
-            and self.c["ports"]["FTP"] == self.c["ports"][PROTOS[1]]
-            and set(PROTOS[:2]) <= set(self.c["enabled"])
-        ):
-            names = list(dict.fromkeys(names + PROTOS[:2]))
+            return self.error("ホームで一括起動の対象を選んでください")
         if "TFTP" in names and not (self.c["tftp_read"] or self.c["tftp_write"]):
             return self.error("TFTP のダウンロードまたはアップロードを許可してください")
         if set(names) - {"TFTP"} and not any(u["active"] for u in self.users.values()):
             return self.error("ユーザー画面で有効なアカウントを登録してください")
+        self.wanted.update(names)
+        self.reconcile()
+
+    def stop(self, p=None):
+        if p:
+            self.wanted.discard(p)
+        else:
+            self.wanted.clear()
+        self.reconcile()
+
+    def reconcile(self):
+        if self.busy:
+            self.pending = True
+            return
         self.busy = True
+        self.pending = False
+        snapshot = copy.deepcopy(self.c)
+        wanted = self.wanted.copy()
 
         def work():
             try:
-                self.m.start(self.c, names)
+                if wanted:
+                    self.m.sync(snapshot, wanted)
+                else:
+                    self.m.stop()
                 err = None
             except Exception as e:
-                err = f"起動失敗  {e}"
+                err = f"待受の変更に失敗しました。稼働状態を確認してください。\n{e}"
             self.events.put(("launch", err))
 
         threading.Thread(target=work, daemon=True).start()
@@ -786,8 +938,13 @@ class App:
                 self.result.configure(text=msg)
             else:
                 self.busy = False
-                if msg and not self.closing:
-                    self.error(msg)
+                if not self.closing:
+                    if self.pending:
+                        self.reconcile()
+                    else:
+                        self.wanted = {p for key in self.m.listeners for p in key}
+                    if msg:
+                        self.error(msg)
         if hasattr(self, "ratio"):
             self.progress["value"] = self.ratio
             if self.generating:
@@ -798,6 +955,7 @@ class App:
             try:
                 rows = {sid: s.row() for sid, s in self.m.sessions.items()}
                 keys = list(self.m.listeners)
+                configs = self.m.configs.copy()
             finally:
                 self.m.lock.release()
             for sid in self.tree.get_children():
@@ -813,7 +971,11 @@ class App:
                 w.configure(
                     text=("● 稼働中  " if group else "○ 停止中  ")
                     + ("UDP " if p == "TFTP" else "")
-                    + f'{self.c["ip"]}:{self.c["ports"][p]}'
+                    + (
+                        f'{configs[group]["ip"]}:{configs[group]["ports"][p]}'
+                        if group
+                        else f'{self.c["ip"]}:{self.c["ports"][p]}'
+                    )
                     + ("  共用" if len(group) > 1 else ""),
                     foreground="#00685f" if group else "#526579",
                 )
@@ -849,31 +1011,8 @@ class App:
     def quit(self):
         if self.closing:
             return
-        try:
-            if not self.m.listeners and not self.busy:
-                try:
-                    self.c.update(self.config())
-                except Exception as e:
-                    if not messagebox.askyesno(
-                        "設定に誤りがあります",
-                        f"{e}\n以前の設定を維持して終了しますか？",
-                    ):
-                        return
-            for k in (
-                "name",
-                "unit",
-                "number",
-                "mode",
-                "pattern",
-                "dest",
-                "digest",
-                "scroll",
-            ):
-                self.c[k] = self.v[k].get()
-            self.c["geometry"] = f"{self.win.winfo_width()}x{self.win.winfo_height()}"
-            save(self.c)
-        except Exception as e:
-            self.error(e)
+        if self.change_timer:
+            self.win.after_cancel(self.change_timer)
         self.closing = True
         self.cancel.set()
 

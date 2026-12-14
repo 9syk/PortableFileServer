@@ -46,6 +46,7 @@ def run(source):
         )
         (app / "share").mkdir()
         (app / "settings.json").write_text(json.dumps(case.c), "utf8")
+        saved_settings = (app / "settings.json").read_bytes()
         startup = subprocess.STARTUPINFO()
         startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         startup.wShowWindow = subprocess.SW_HIDE
@@ -81,7 +82,8 @@ def run(source):
             else:
                 assert "停止" in log and "fixture-secret" not in log
                 assert proc.returncode == 0
-                print("shutdown and log OK")
+                assert saved_settings == (app / "settings.json").read_bytes()
+                print("shutdown, logs and unchanged JSON OK")
     finally:
         case.tearDown()
 

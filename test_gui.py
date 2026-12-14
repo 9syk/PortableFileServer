@@ -39,8 +39,9 @@ class Gui(unittest.TestCase):
             a.uname.set("tester")
             a.pw.set("gui-fixture")
             a.register()
-            self.assertNotIn(
-                "gui-fixture", (Path(folder) / "settings.json").read_text("utf8")
+            self.assertEqual(
+                (Path(folder) / "settings.json").read_text("utf8"),
+                core.json.dumps(legacy, ensure_ascii=False, indent=2),
             )
             existing = Path(folder) / "share/test.bin"
             existing.write_bytes(b"old")
@@ -117,8 +118,8 @@ class Gui(unittest.TestCase):
                 self.assertCountEqual(files.names.values(), ["0001", name])
                 tree = files.tree
 
-                def click(item):
-                    x, y, width, height = tree.bbox(item, "file")
+                def click(item, column="file"):
+                    x, y, width, height = tree.bbox(item, column)
                     tree.event_generate("<ButtonPress-1>", x=x + 10, y=y + height // 2)
                     tree.event_generate(
                         "<ButtonRelease-1>", x=x + 10, y=y + height // 2
@@ -133,9 +134,13 @@ class Gui(unittest.TestCase):
                         click(row)
                         click(row)
                         copy.assert_called_with(expected)
+                        click(row, "folder")
+                        copy.assert_called_with(
+                            "sub/" + name if expected == name else "0001"
+                        )
                     tree.event_generate("<ButtonRelease-1>", x=20, y=5)
-                    self.assertEqual(copy.call_count, 4)
-                    self.assertEqual(clear.call_count, 4)
+                    self.assertEqual(copy.call_count, 6)
+                    self.assertEqual(clear.call_count, 6)
                 app.v["root"].set("empty")
                 files.refresh()
                 wait()
@@ -150,5 +155,114 @@ class Gui(unittest.TestCase):
                 self.assertIsNot(files, app.file_list)
                 app.file_list.destroy()
             finally:
-                app.closing = True
+                app.quit()
                 w.mainloop()
+
+    def test_live_settings(self):
+        import ftplib, json, time
+        from test_server import port
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            main, "HOME", Path(folder)
+        ), patch.object(core, "HOME", Path(folder)):
+            w = main.tk.Tk()
+            w.withdraw()
+            a = main.App(w)
+            errors = []
+            a.error = lambda e: errors.append(str(e))
+
+            def settle():
+                deadline = time.monotonic() + 6
+                w.update()
+                while (
+                    a.busy or a.change_timer or a.m.sessions
+                ) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                    w.update()
+                self.assertFalse(a.busy or a.change_timer or a.m.sessions)
+                self.assertFalse(errors)
+
+            path = Path(folder) / "settings.json"
+            try:
+                self.assertEqual(
+                    [a.protocol_tabs.tab(i, "text") for i in a.protocol_tabs.tabs()],
+                    ["FTP", "FTPS", "SFTP", "TFTP"],
+                )
+                a.uname.set("tester")
+                a.pw.set("temporary-password")
+                a.register()
+                a.toggle_button.invoke()
+                self.assertTrue(all(x.get() for x in a.right.values()))
+                a.toggle_button.invoke()
+                self.assertEqual(a.users["tester"]["rights"], "")
+                a.toggle_button.invoke()
+                a.port["FTP"].set(str(port()))
+                a.port["TFTP"].set(str(port()))
+                a.enabled["TFTP"].set(True)
+                a.v["level"].set("TRACE")
+                self.assertEqual(a.audit.c["level"], "TRACE")
+                a.launch()
+                settle()
+                self.assertEqual(set(a.m.listeners), {("FTP",), ("TFTP",)})
+                udp = a.m.listeners[("TFTP",)]
+                old = a.m.listeners[("FTP",)]
+                a.port["FTP"].set("70000")
+                settle()
+                self.assertIs(a.m.listeners[("FTP",)], old)
+                self.assertIn("未反映", a.warning.cget("text"))
+                new_port = port()
+                a.port["FTP"].set(str(new_port))
+                settle()
+                self.assertEqual(old.fileno(), -1)
+                self.assertIs(a.m.listeners[("TFTP",)], udp)
+                with ftplib.FTP(timeout=5) as client:
+                    client.connect("127.0.0.1", new_port)
+                    client.login("tester", "temporary-password")
+                    client.quit()
+                settle()
+                self.assertFalse(path.exists())
+                a.save_button.invoke()
+                original = path.read_bytes()
+                self.assertNotIn(b"temporary-password", original)
+                data = json.loads(original)
+                self.assertEqual(data["ports"]["FTP"], new_port)
+                self.assertEqual(data["enabled"], ["FTP", "TFTP"])
+                a.enabled["FTP"].set(False)
+                a.port["Explicit FTPS"].set(str(new_port))
+                a.launch("Explicit FTPS")
+                settle()
+                self.assertIn(("Explicit FTPS", "FTP"), a.m.listeners)
+                a.stop("Explicit FTPS")
+                settle()
+                self.assertIn(("FTP",), a.m.listeners)
+                self.assertIs(a.m.listeners[("TFTP",)], udp)
+                a.toggle_button.invoke()
+                settle()
+                with ftplib.FTP(timeout=5) as client:
+                    client.connect("127.0.0.1", new_port)
+                    client.login("tester", "temporary-password")
+                    with self.assertRaises(ftplib.error_perm):
+                        client.sendcmd("NLST")
+                    client.quit()
+                a.stop()
+                settle()
+                self.assertFalse(a.m.listeners)
+                with patch.object(main.messagebox, "askyesno", return_value=True):
+                    a.reset()
+                self.assertEqual(path.read_bytes(), original)
+            finally:
+                a.quit()
+                w.mainloop()
+            self.assertEqual(path.read_bytes(), original)
+            w = main.tk.Tk()
+            w.withdraw()
+            a = main.App(w)
+            try:
+                self.assertTrue(a.enabled["FTP"].get())
+                self.assertEqual(a.port["FTP"].get(), str(new_port))
+                self.assertEqual(a.users["tester"]["rights"], "".join(core.RIGHTS))
+                a.v["level"].set("WARN")
+            finally:
+                a.quit()
+                w.mainloop()
+            self.assertEqual(path.read_bytes(), original)
